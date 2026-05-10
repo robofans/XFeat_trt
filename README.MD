@@ -1,0 +1,1 @@
+./test_pipeline ../data/V1_03_difficult/mav0/cam0/data
