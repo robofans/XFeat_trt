@@ -1,5 +1,27 @@
-.claude
-build
-data
-pipeline_output
-weights
+# Build
+build/
+cmake-build-*/
+
+# IDE
+.claude/
+.vscode/
+*.swp
+*.swo
+
+# Data & Outputs
+data/
+pipeline_output/
+*.mp4
+*.avi
+*.mkv
+
+# Model files (should be generated from accelerated_features/weights/xfeat.pt)
+weights/*.onnx
+weights/*.trt
+weights/*.pt
+
+plan.md
+run_docker.sh
+
+
+

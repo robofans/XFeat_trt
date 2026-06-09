@@ -1,9 +1,7 @@
 #include "post_processing.h"
 #include "cuda_utils.h"
-#include <thrust/device_vector.h>
-#include <thrust/sort.h>
-#include <thrust/sequence.h>
-#include <thrust/gather.h>
+#include <algorithm>
+#include <vector>
 
 // =============================================================================
 // XFeatOutput 析构函数
@@ -24,19 +22,21 @@ XFeatOutput::~XFeatOutput() {
 // =============================================================================
 
 PostProcessor::PostProcessor(const PostProcessConfig& config)
-    : config_(config), d_temp_softmax_(nullptr), d_keypoint_count_(nullptr) {
-    
+    : config_(config), d_temp_softmax_(nullptr), d_keypoint_count_(nullptr),
+      d_heatmap_(nullptr), d_k1h_scores_(nullptr), d_m1_normalized_(nullptr),
+      max_keypoints_(config.top_k * 2) {
+
     // 创建 cuDNN handle
     CUDNN_CHECK(cudnnCreate(&cudnn_handle_));
-    
+
     // 创建 CUDA 流
     CUDA_CHECK(cudaStreamCreate(&stream_));
     CUDNN_CHECK(cudnnSetStream(cudnn_handle_, stream_));
-    
+
     // 创建 tensor 描述符
     CUDNN_CHECK(cudnnCreateTensorDescriptor(&input_desc_));
     CUDNN_CHECK(cudnnCreateTensorDescriptor(&output_desc_));
-    
+
     // 设置输入描述符 (B, 65, H/8, W/8) - K1 有 65 个通道
     CUDNN_CHECK(cudnnSetTensor4dDescriptor(
         input_desc_,
@@ -47,7 +47,7 @@ PostProcessor::PostProcessor(const PostProcessConfig& config)
         config_.feature_h,
         config_.feature_w
     ));
-    
+
     // 设置输出描述符：softmax 后的 65 通道
     CUDNN_CHECK(cudnnSetTensor4dDescriptor(
         output_desc_,
@@ -58,23 +58,35 @@ PostProcessor::PostProcessor(const PostProcessConfig& config)
         config_.feature_h,
         config_.feature_w
     ));
-    
+
     // 分配临时 softmax 输出缓冲区（65 通道）
     size_t temp_size = config_.batch_size * 65 * config_.feature_h * config_.feature_w * sizeof(float);
     CUDA_CHECK(cudaMalloc(&d_temp_softmax_, temp_size));
-    
+
     // 分配关键点计数器
     CUDA_CHECK(cudaMalloc(&d_keypoint_count_, sizeof(int)));
+
+    // 预分配可复用的热力图缓冲区
+    int out_h = config_.feature_h * 8;
+    int out_w = config_.feature_w * 8;
+    size_t heatmap_size = out_h * out_w * sizeof(float);
+    CUDA_CHECK(cudaMalloc(&d_heatmap_, heatmap_size));
+
+    // 预分配 K1h 分数临时缓冲区
+    CUDA_CHECK(cudaMalloc(&d_k1h_scores_, max_keypoints_ * sizeof(float)));
+
+    // 预分配 M1 归一化缓冲区
+    size_t m1_size = 64 * config_.feature_h * config_.feature_w * sizeof(float);
+    CUDA_CHECK(cudaMalloc(&d_m1_normalized_, m1_size));
 }
 
 PostProcessor::~PostProcessor() {
-    if (d_temp_softmax_) {
-        cudaFree(d_temp_softmax_);
-    }
-    if (d_keypoint_count_) {
-        cudaFree(d_keypoint_count_);
-    }
-    
+    if (d_temp_softmax_) cudaFree(d_temp_softmax_);
+    if (d_keypoint_count_) cudaFree(d_keypoint_count_);
+    if (d_heatmap_) cudaFree(d_heatmap_);
+    if (d_k1h_scores_) cudaFree(d_k1h_scores_);
+    if (d_m1_normalized_) cudaFree(d_m1_normalized_);
+
     cudnnDestroyTensorDescriptor(input_desc_);
     cudnnDestroyTensorDescriptor(output_desc_);
     cudaStreamDestroy(stream_);
@@ -132,17 +144,15 @@ void PostProcessor::GetKeypointHeatmap(const float* k1_input, float* heatmap) {
     // 步骤 1: 对 K1 的 65 通道执行 softmax
     CUDNN_CHECK(cudnnSoftmaxForward(
         cudnn_handle_,
-        CUDNN_SOFTMAX_ACCURATE,      // 算法
-        CUDNN_SOFTMAX_MODE_CHANNEL,  // 沿通道维度 (dim=1)
+        CUDNN_SOFTMAX_ACCURATE,
+        CUDNN_SOFTMAX_MODE_CHANNEL,
         &alpha,
         input_desc_,
-        k1_input,                    // 输入 (B, 65, H/8, W/8)
+        k1_input,
         &beta,
         output_desc_,
-        d_temp_softmax_              // 输出 (B, 65, H/8, W/8)
+        d_temp_softmax_
     ));
-        
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
 
     // 步骤 2: Depth-to-space: (B, 64, H/8, W/8) -> (B, 1, H, W)
     int out_h = config_.feature_h * 8;
@@ -155,12 +165,11 @@ void PostProcessor::GetKeypointHeatmap(const float* k1_input, float* heatmap) {
     );
     
     DepthToSpaceKernel<<<grid_dim, block_dim, 0, stream_>>>(
-        d_temp_softmax_,  // 使用 softmax 后的前 64 通道
+        d_temp_softmax_,
         heatmap,
         config_.feature_h,
         config_.feature_w
     );
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 // =============================================================================
@@ -306,10 +315,9 @@ void PostProcessor::NMS(const float* heatmap,
                         int kernel_size) {
     int out_h = config_.feature_h * 8;
     int out_w = config_.feature_w * 8;
-    
-    // 分配临时缓冲区用于存储 K1h 的原始分数
-    float* d_k1h_scores;
-    CUDA_CHECK(cudaMalloc(&d_k1h_scores, max_keypoints * sizeof(float)));
+
+    // 使用预分配的临时缓冲区
+    float* d_k1h_scores = d_k1h_scores_;
     
     // 重置关键点计数器
     CUDA_CHECK(cudaMemsetAsync(d_keypoint_count_, 0, sizeof(int), stream_));
@@ -362,12 +370,7 @@ void PostProcessor::NMS(const float* heatmap,
             d_k1h_scores,
             d_scores
         );
-        
-        CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
-    
-    // 释放临时缓冲区
-    CUDA_CHECK(cudaFree(d_k1h_scores));
 }
 
 // =============================================================================
@@ -379,48 +382,41 @@ void PostProcessor::SelectTopK(int* d_keypoints,
                                int* num_keypoints,
                                int top_k) {
     int total_keypoints = *num_keypoints;
-    
-    // 如果关键点数量已经小于等于 top_k，无需处理
+
     if (total_keypoints <= top_k) {
         return;
     }
-    
-    // 使用 Thrust 在 GPU 上进行排序
-    try {
-        // 包装 GPU 指针为 thrust device_ptr
-        thrust::device_ptr<float> scores_ptr(d_scores);
-        thrust::device_ptr<int> keypoints_ptr(d_keypoints);
-        
-        // 创建索引序列
-        thrust::device_vector<int> indices(total_keypoints);
-        thrust::sequence(indices.begin(), indices.end());
-        
-        // 按分数降序排序索引（与 Python 的 torch.argsort(-scores) 等价）
-        thrust::sort_by_key(scores_ptr, scores_ptr + total_keypoints,
-                           indices.begin(),
-                           thrust::greater<float>());
-        
-        // 分配临时缓冲区存储排序后的关键点
-        thrust::device_vector<int> keypoints_sorted(top_k * 2);
-        
-        // 根据排序后的索引重新排列关键点
-        for (int i = 0; i < top_k; i++) {
-            int src_idx = indices[i];
-            keypoints_sorted[i * 2 + 0] = keypoints_ptr[src_idx * 2 + 0];
-            keypoints_sorted[i * 2 + 1] = keypoints_ptr[src_idx * 2 + 1];
-        }
-        
-        // 复制排序后的前 top_k 个关键点回原数组
-        thrust::copy(keypoints_sorted.begin(), keypoints_sorted.end(), keypoints_ptr);
-        
-        // 分数已经按降序排列，前 top_k 个已经在正确位置
-        
-        *num_keypoints = top_k;
-        
-    } catch (const std::exception& e) {
-        std::cerr << "SelectTopK error: " << e.what() << std::endl;
-        throw;
+
+    // 拷贝 scores 和 keypoints 到 host，在 CPU 上做 argsort
+    // 避免 Thrust device_vector::operator[] 逐元素 D2H 的巨大开销
+    std::vector<float> host_scores(total_keypoints);
+    std::vector<int> host_kpts(total_keypoints * 2);
+
+    cudaMemcpy(host_scores.data(), d_scores, total_keypoints * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(host_kpts.data(), d_keypoints, total_keypoints * 2 * sizeof(int), cudaMemcpyDeviceToHost);
+
+    // CPU 上构建索引并按分数降序排序
+    std::vector<int> indices(total_keypoints);
+    for (int i = 0; i < total_keypoints; i++) indices[i] = i;
+
+    std::sort(indices.begin(), indices.end(),
+              [&host_scores](int a, int b) { return host_scores[a] > host_scores[b]; });
+
+    // 重排前 top_k 个 keypoints 和 scores 到临时 buffer
+    std::vector<int> sorted_kpts(top_k * 2);
+    std::vector<float> sorted_scores(top_k);
+    for (int i = 0; i < top_k; i++) {
+        int src = indices[i];
+        sorted_kpts[i * 2 + 0] = host_kpts[src * 2 + 0];
+        sorted_kpts[i * 2 + 1] = host_kpts[src * 2 + 1];
+        sorted_scores[i] = host_scores[src];
     }
+
+    // 写回 GPU
+    cudaMemcpy(d_keypoints, sorted_kpts.data(), top_k * 2 * sizeof(int), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_scores, sorted_scores.data(), top_k * sizeof(float), cudaMemcpyHostToDevice);
+
+    *num_keypoints = top_k;
 }
 
 // =============================================================================
@@ -584,13 +580,12 @@ void PostProcessor::InterpolateDescriptors(const float* m1_input,
                                            int orig_h,
                                            int orig_w) {
     if (num_keypoints == 0) return;
-    
-    const int channels = 64;  // XFeat 描述子维度
-    
-    // 分配临时缓冲区用于存储归一化后的 M1
+
+    const int channels = 64;
+
+    // 使用预分配的 M1 归一化缓冲区
+    float* d_m1_normalized = d_m1_normalized_;
     size_t m1_size = channels * config_.feature_h * config_.feature_w * sizeof(float);
-    float* d_m1_normalized;
-    CUDA_CHECK(cudaMalloc(&d_m1_normalized, m1_size));
     
     // 复制 M1 到临时缓冲区
     CUDA_CHECK(cudaMemcpyAsync(d_m1_normalized, m1_input, m1_size,
@@ -634,9 +629,6 @@ void PostProcessor::InterpolateDescriptors(const float* m1_input,
     );
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    
-    // 释放临时缓冲区
-    CUDA_CHECK(cudaFree(d_m1_normalized));
 }
 
 // =============================================================================
@@ -677,6 +669,32 @@ void PostProcessor::CorrectKeypointScale(const int* d_keypoints_int,
 }
 
 // =============================================================================
+// PrepareOutputBuffers - 预分配 output 的 GPU 缓冲区
+// =============================================================================
+
+void PostProcessor::PrepareOutputBuffers(XFeatOutput& output) {
+    int max_kpts = config_.top_k * 2;
+
+    // 释放旧的（如果有）
+    if (output.d_keypoints_int) { cudaFree(output.d_keypoints_int); }
+    if (output.d_scores) { cudaFree(output.d_scores); }
+    if (output.d_descriptors) { cudaFree(output.d_descriptors); }
+    if (output.d_keypoints_float) { cudaFree(output.d_keypoints_float); }
+    if (output.keypoints) { delete[] output.keypoints; }
+    if (output.scores) { delete[] output.scores; }
+    if (output.descriptors) { delete[] output.descriptors; }
+
+    CUDA_CHECK(cudaMalloc((void**)&output.d_keypoints_int, max_kpts * 2 * sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void**)&output.d_scores, max_kpts * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void**)&output.d_descriptors, max_kpts * 64 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void**)&output.d_keypoints_float, max_kpts * 2 * sizeof(float)));
+
+    output.keypoints = new float[max_kpts * 2];
+    output.scores = new float[max_kpts];
+    output.descriptors = new float[max_kpts * 64];
+}
+
+// =============================================================================
 // PostProcessorTrt - 完整的端到端后处理流程
 // =============================================================================
 
@@ -684,56 +702,50 @@ void PostProcessor::PostProcessorTrt(const float* m1_input,
                                      const float* k1_input,
                                      const float* h1_input,
                                      XFeatOutput& output) {
-    // 1. 获取 K1 heatmap (softmax + depth-to-space)
-    int out_h = config_.feature_h * 8;
-    int out_w = config_.feature_w * 8;
-    size_t heatmap_size = out_h * out_w * sizeof(float);
-    
-    float* d_heatmap;
-    CUDA_CHECK(cudaMalloc(&d_heatmap, heatmap_size));
-    
-    GetKeypointHeatmap(k1_input, d_heatmap);
-    
-    // 2. 分配临时缓冲区
-    int max_keypoints = config_.top_k * 2;  // 预留 2 倍空间
-    CUDA_CHECK(cudaMalloc((void**)&output.d_keypoints_int, max_keypoints * 2 * sizeof(int)));
-    CUDA_CHECK(cudaMalloc((void**)&output.d_scores, max_keypoints * sizeof(float)));
-    
+    // 1. 获取 K1 heatmap (softmax + depth-to-space) — 使用预分配的 heatmap
+    GetKeypointHeatmap(k1_input, d_heatmap_);
+
+    // 2. 如果 output 缓冲区未分配，首次分配；否则复用
+    int need_kpts = config_.top_k * 2;
+    bool need_alloc = (!output.d_keypoints_int || !output.d_scores ||
+                       !output.d_descriptors || !output.d_keypoints_float);
+
+    if (need_alloc) {
+        CUDA_CHECK(cudaMalloc((void**)&output.d_keypoints_int, need_kpts * 2 * sizeof(int)));
+        CUDA_CHECK(cudaMalloc((void**)&output.d_scores, need_kpts * sizeof(float)));
+        CUDA_CHECK(cudaMalloc((void**)&output.d_descriptors, need_kpts * 64 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc((void**)&output.d_keypoints_float, need_kpts * 2 * sizeof(float)));
+    }
+
     // 3. NMS 提取关键点
     int num_keypoints = 0;
-    NMS(d_heatmap, h1_input, output.d_keypoints_int, output.d_scores,
-        &num_keypoints, max_keypoints, 5);
-    
+    NMS(d_heatmap_, h1_input, output.d_keypoints_int, output.d_scores,
+        &num_keypoints, need_kpts, 5);
+
     // 4. Top-K 选择
     if (num_keypoints > config_.top_k) {
         SelectTopK(output.d_keypoints_int, output.d_scores, &num_keypoints, config_.top_k);
     }
-    
+
     output.num_keypoints = num_keypoints;
-    
+
     // 5. 插值提取描述子
-    CUDA_CHECK(cudaMalloc((void**)&output.d_descriptors, num_keypoints * 64 * sizeof(float)));
-    
     InterpolateDescriptors(m1_input, output.d_keypoints_int, num_keypoints,
                           output.d_descriptors, config_.orig_h, config_.orig_w);
-    
+
     // 6. 修正关键点尺度
-    CUDA_CHECK(cudaMalloc((void**)&output.d_keypoints_float, num_keypoints * 2 * sizeof(float)));
     CorrectKeypointScale(output.d_keypoints_int, num_keypoints, output.d_keypoints_float);
-    
+
     // 7. 复制结果到 CPU
-    output.keypoints = new float[num_keypoints * 2];
-    output.scores = new float[num_keypoints];
-    output.descriptors = new float[num_keypoints * 64];
-    
+    if (!output.keypoints) output.keypoints = new float[num_keypoints * 2];
+    if (!output.scores) output.scores = new float[num_keypoints];
+    if (!output.descriptors) output.descriptors = new float[num_keypoints * 64];
+
     CUDA_CHECK(cudaMemcpy(output.keypoints, output.d_keypoints_float,
                          num_keypoints * 2 * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(output.scores, output.d_scores,
                          num_keypoints * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(output.descriptors, output.d_descriptors,
                          num_keypoints * 64 * sizeof(float), cudaMemcpyDeviceToHost));
-    
-    // 清理临时缓冲区
-    CUDA_CHECK(cudaFree(d_heatmap));
 }
 

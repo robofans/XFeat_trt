@@ -7,8 +7,42 @@
 // BruteForceMatcher 实现
 // =============================================================================
 
-BruteForceMatcher::BruteForceMatcher(float min_cossim) 
+BruteForceMatcher::BruteForceMatcher(float min_cossim)
     : min_cossim_(min_cossim) {
+}
+
+BruteForceMatcher::~BruteForceMatcher() {
+    if (d_desc0_) cudaFree(d_desc0_);
+    if (d_desc1_) cudaFree(d_desc1_);
+    if (d_best_idx_0to1_) cudaFree(d_best_idx_0to1_);
+    if (d_best_idx_1to0_) cudaFree(d_best_idx_1to0_);
+    if (d_best_sim_0to1_) cudaFree(d_best_sim_0to1_);
+    if (d_best_sim_1to0_) cudaFree(d_best_sim_1to0_);
+    if (stream_) cudaStreamDestroy(stream_);
+}
+
+void BruteForceMatcher::PrepareGPU(int max_num0, int max_num1) {
+    const int D = 64;
+
+    // 释放旧的
+    if (d_desc0_) { cudaFree(d_desc0_); d_desc0_ = nullptr; }
+    if (d_desc1_) { cudaFree(d_desc1_); d_desc1_ = nullptr; }
+    if (d_best_idx_0to1_) { cudaFree(d_best_idx_0to1_); d_best_idx_0to1_ = nullptr; }
+    if (d_best_idx_1to0_) { cudaFree(d_best_idx_1to0_); d_best_idx_1to0_ = nullptr; }
+    if (d_best_sim_0to1_) { cudaFree(d_best_sim_0to1_); d_best_sim_0to1_ = nullptr; }
+    if (d_best_sim_1to0_) { cudaFree(d_best_sim_1to0_); d_best_sim_1to0_ = nullptr; }
+    if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
+
+    alloc_num0_ = max_num0;
+    alloc_num1_ = max_num1;
+
+    cudaMalloc(&d_desc0_, max_num0 * D * sizeof(float));
+    cudaMalloc(&d_desc1_, max_num1 * D * sizeof(float));
+    cudaMalloc(&d_best_idx_0to1_, max_num0 * sizeof(int));
+    cudaMalloc(&d_best_idx_1to0_, max_num1 * sizeof(int));
+    cudaMalloc(&d_best_sim_0to1_, max_num0 * sizeof(float));
+    cudaMalloc(&d_best_sim_1to0_, max_num1 * sizeof(float));
+    cudaStreamCreate(&stream_);
 }
 
 float BruteForceMatcher::ComputeCosSim(const float* desc0, const float* desc1) {
@@ -101,51 +135,46 @@ void BruteForceMatcher::MatchGPU(const float* desc0, int num0,
                                   const float* desc1, int num1,
                                   MatchResult& result) {
     result.clear();
-    
+
     if (num0 == 0 || num1 == 0) {
         return;
     }
-    
+
     const int D = 64;
-    const int BLOCK_T = 128;
-    
-    // 分配GPU内存
-    float *d_desc0, *d_desc1;
-    int *d_best_idx_0to1, *d_best_idx_1to0;
-    float *d_best_sim_0to1, *d_best_sim_1to0;
-    
-    cudaMalloc(&d_desc0, num0 * D * sizeof(float));
-    cudaMalloc(&d_desc1, num1 * D * sizeof(float));
-    cudaMalloc(&d_best_idx_0to1, num0 * sizeof(int));
-    cudaMalloc(&d_best_idx_1to0, num1 * sizeof(int));
-    cudaMalloc(&d_best_sim_0to1, num0 * sizeof(float));
-    cudaMalloc(&d_best_sim_1to0, num1 * sizeof(float));
-    
+
+    // 如果需要更大的缓冲区，重新分配
+    if (!d_desc0_ || num0 > alloc_num0_ || num1 > alloc_num1_) {
+        PrepareGPU(std::max(num0, alloc_num0_), std::max(num1, alloc_num1_));
+    }
+
     // 拷贝数据到GPU
-    cudaMemcpy(d_desc0, desc0, num0 * D * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_desc1, desc1, num1 * D * sizeof(float), cudaMemcpyHostToDevice);
-    
+    cudaMemcpyAsync(d_desc0_, desc0, num0 * D * sizeof(float), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_desc1_, desc1, num1 * D * sizeof(float), cudaMemcpyHostToDevice, stream_);
+
     // 找desc0->desc1的最近邻
     LaunchFindNNKernel(
-        d_desc0, d_desc1, num0, num1,
-        d_best_idx_0to1, d_best_sim_0to1
+        d_desc0_, d_desc1_, num0, num1,
+        d_best_idx_0to1_, d_best_sim_0to1_,
+        stream_
     );
-    
+
     // 找desc1->desc0的最近邻
     LaunchFindNNKernel(
-        d_desc1, d_desc0, num1, num0,
-        d_best_idx_1to0, d_best_sim_1to0
+        d_desc1_, d_desc0_, num1, num0,
+        d_best_idx_1to0_, d_best_sim_1to0_,
+        stream_
     );
-    
+
     // 拷贝结果回CPU
     std::vector<int> best_idx_0to1(num0);
     std::vector<int> best_idx_1to0(num1);
     std::vector<float> best_sim_0to1(num0);
-    
-    cudaMemcpy(best_idx_0to1.data(), d_best_idx_0to1, num0 * sizeof(int), cudaMemcpyDeviceToHost);
-    cudaMemcpy(best_idx_1to0.data(), d_best_idx_1to0, num1 * sizeof(int), cudaMemcpyDeviceToHost);
-    cudaMemcpy(best_sim_0to1.data(), d_best_sim_0to1, num0 * sizeof(float), cudaMemcpyDeviceToHost);
-    
+
+    cudaMemcpyAsync(best_idx_0to1.data(), d_best_idx_0to1_, num0 * sizeof(int), cudaMemcpyDeviceToHost, stream_);
+    cudaMemcpyAsync(best_idx_1to0.data(), d_best_idx_1to0_, num1 * sizeof(int), cudaMemcpyDeviceToHost, stream_);
+    cudaMemcpyAsync(best_sim_0to1.data(), d_best_sim_0to1_, num0 * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+    cudaStreamSynchronize(stream_);
+
     // 互近邻过滤
     for (int i = 0; i < num0; ++i) {
         int j = best_idx_0to1[i];
@@ -156,14 +185,6 @@ void BruteForceMatcher::MatchGPU(const float* desc0, int num0,
             }
         }
     }
-    
-    // 释放GPU内存
-    cudaFree(d_desc0);
-    cudaFree(d_desc1);
-    cudaFree(d_best_idx_0to1);
-    cudaFree(d_best_idx_1to0);
-    cudaFree(d_best_sim_0to1);
-    cudaFree(d_best_sim_1to0);
 }
 
 // =============================================================================

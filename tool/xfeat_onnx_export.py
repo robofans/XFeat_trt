@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """
-XFeat ONNX 导出脚本
-简单导出 XFeat 模型为 ONNX 格式
+XFeat ONNX export script.
+
+Usage:
+    # Fixed H/W (original behavior)
+    python3 tool/xfeat_onnx_export.py --height 480 --width 736
+
+    # Dynamic H/W (for variable-size inference)
+    python3 tool/xfeat_onnx_export.py --height 480 --width 736 --dynamic-hw
 """
 
 import sys
 import os
 
-# 添加 accelerated_features 到路径
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'accelerated_features'))
 
 import torch
@@ -19,116 +24,124 @@ def export_xfeat_to_onnx(
     output_path='xfeat.onnx',
     input_height=480,
     input_width=640,
-    opset_version=11
+    opset_version=11,
+    dynamic_hw=False,
 ):
     """
-    导出 XFeat 模型为 ONNX 格式
-    
-    参数:
-        weights_path: 模型权重文件路径
-        output_path: 输出的 ONNX 文件路径
-        input_height: 输入图像高度 (必须是32的倍数)
-        input_width: 输入图像宽度 (必须是32的倍数)
-        opset_version: ONNX opset 版本
+    Export XFeat model to ONNX format.
+
+    Args:
+        weights_path: model weights file path
+        output_path:  output ONNX file path
+        input_height: sample input height (multiple of 32)
+        input_width:  sample input width (multiple of 32)
+        opset_version: ONNX opset version
+        dynamic_hw:   if True, mark H and W as dynamic axes
     """
-    
-    # 确保输入尺寸是32的倍数
-    assert input_height % 32 == 0, "输入高度必须是32的倍数"
-    assert input_width % 32 == 0, "输入宽度必须是32的倍数"
-    
-    print(f"正在加载 XFeat 模型...")
-    
-    # 创建模型
+
+    assert input_height % 32 == 0, "input height must be multiple of 32"
+    assert input_width % 32 == 0, "input width must be multiple of 32"
+
+    print("Loading XFeat model...")
+
     model = XFeatModel()
-    
-    # 加载权重
+
     if os.path.exists(weights_path):
-        print(f"从 {weights_path} 加载权重")
+        print(f"Loading weights from {weights_path}")
         state_dict = torch.load(weights_path, map_location='cpu')
         model.load_state_dict(state_dict)
     else:
-        print(f"警告: 权重文件 {weights_path} 不存在，使用随机初始化的权重")
-    
-    # 设置为评估模式
+        print(f"Warning: weights file {weights_path} not found, using random init")
+
     model.eval()
-    
-    # 创建示例输入 (batch_size=1, channels=1, height, width)
+
     dummy_input = torch.randn(1, 1, input_height, input_width)
-    
-    print(f"输入形状: {dummy_input.shape}")
-    print(f"正在导出 ONNX 模型到 {output_path}...")
-    
-    # 导出为 ONNX
+    print(f"Input shape: {dummy_input.shape}")
+    print(f"Exporting ONNX to {output_path}...")
+
+    dynamic_axes = {
+        'input': {0: 'batch_size'},
+        'feats': {0: 'batch_size'},
+        'keypoints': {0: 'batch_size'},
+        'heatmap': {0: 'batch_size'},
+    }
+    if dynamic_hw:
+        dynamic_axes['input'].update({2: 'height', 3: 'width'})
+        dynamic_axes['feats'].update({2: 'feat_height', 3: 'feat_width'})
+        dynamic_axes['keypoints'].update({2: 'kp_height', 3: 'kp_width'})
+        dynamic_axes['heatmap'].update({2: 'hm_height', 3: 'hm_width'})
+        print("  H/W axes marked as dynamic")
+
     torch.onnx.export(
-        model,                          # 模型
-        dummy_input,                    # 示例输入
-        output_path,                    # 输出文件路径
-        export_params=True,             # 导出参数
-        opset_version=opset_version,    # ONNX opset 版本
-        do_constant_folding=True,       # 常量折叠优化
-        input_names=['input'],          # 输入名称
-        output_names=['feats', 'keypoints', 'heatmap'],  # 输出名称
-        dynamic_axes={
-            'input': {0: 'batch_size'},      # 动态 batch size
-            'feats': {0: 'batch_size'},
-            'keypoints': {0: 'batch_size'},
-            'heatmap': {0: 'batch_size'}
-        }
+        model,
+        dummy_input,
+        output_path,
+        export_params=True,
+        opset_version=opset_version,
+        do_constant_folding=True,
+        input_names=['input'],
+        output_names=['feats', 'keypoints', 'heatmap'],
+        dynamic_axes=dynamic_axes,
     )
-    
-    print(f"✓ 成功导出 ONNX 模型到 {output_path}")
-    
-    # 验证导出的模型
-    print("\n正在验证 ONNX 模型...")
+
+    print(f"ONNX export done: {output_path}")
+
+    print("\nVerifying ONNX model...")
     import onnx
     onnx_model = onnx.load(output_path)
     onnx.checker.check_model(onnx_model)
-    print("✓ ONNX 模型验证通过")
-    
-    # 打印模型信息
-    print("\n模型输出信息:")
-    print(f"  - feats: 特征图 (B, 64, H/8, W/8)")
-    print(f"  - keypoints: 关键点 logits (B, 65, H/8, W/8)")
-    print(f"  - heatmap: 可靠性热图 (B, 1, H/8, W/8)")
-    
+    print("ONNX model verified")
+
+    print("\nModel I/O:")
+    for inp in onnx_model.graph.input:
+        shape = [d.dim_value for d in inp.type.tensor_type.shape.dim]
+        print(f"  input {inp.name}: {shape}")
+    for out in onnx_model.graph.output:
+        shape = [d.dim_value for d in out.type.tensor_type.shape.dim]
+        print(f"  output {out.name}: {shape}")
+
     return output_path
 
+
 def main():
-    """主函数"""
     import argparse
-    
-    parser = argparse.ArgumentParser(description='导出 XFeat 模型为 ONNX 格式')
-    parser.add_argument('--weights', type=str, 
+
+    parser = argparse.ArgumentParser(description='Export XFeat model to ONNX')
+    parser.add_argument('--weights', type=str,
                        default='../accelerated_features/weights/xfeat.pt',
-                       help='模型权重文件路径')
-    parser.add_argument('--output', type=str, 
+                       help='Model weights file path')
+    parser.add_argument('--output', type=str,
                        default='xfeat.onnx',
-                       help='输出 ONNX 文件路径')
-    parser.add_argument('--height', type=int, 
+                       help='Output ONNX file path')
+    parser.add_argument('--height', type=int,
                        default=480,
-                       help='输入图像高度 (必须是32的倍数)')
-    parser.add_argument('--width', type=int, 
+                       help='Input height (multiple of 32)')
+    parser.add_argument('--width', type=int,
                        default=736,
-                       help='输入图像宽度 (必须是32的倍数)')
-    parser.add_argument('--opset', type=int, 
+                       help='Input width (multiple of 32)')
+    parser.add_argument('--opset', type=int,
                        default=11,
-                       help='ONNX opset 版本')
-    
+                       help='ONNX opset version')
+    parser.add_argument('--dynamic-hw', action='store_true',
+                       help='Mark H and W as dynamic axes for variable-size input')
+
     args = parser.parse_args()
-    
+
     try:
         export_xfeat_to_onnx(
             weights_path=args.weights,
             output_path=args.output,
             input_height=args.height,
             input_width=args.width,
-            opset_version=args.opset
+            opset_version=args.opset,
+            dynamic_hw=args.dynamic_hw,
         )
     except Exception as e:
-        print(f"错误: {e}")
+        print(f"Error: {e}")
         import traceback
         traceback.print_exc()
         sys.exit(1)
+
 
 if __name__ == '__main__':
     main()

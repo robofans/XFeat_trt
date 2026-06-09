@@ -178,29 +178,44 @@ public:
     
     /**
      * @brief 完整的端到端后处理流程
-     * 
+     *
      * 执行完整的后处理：heatmap -> NMS -> Top-K -> 描述子 -> 坐标缩放
-     * 结果保存在 output 中，包括 CPU 和 GPU 内存
-     * 
+     * 结果保存在 output 中。如果 output 的 GPU 缓冲区已分配，将复用而非重新分配。
+     *
      * @param[in]  m1_input  描述子特征图 (batch, 64, H/8, W/8)
      * @param[in]  k1_input  关键点 logits (batch, 65, H/8, W/8)
      * @param[in]  h1_input  可靠度图 (batch, 1, H/8, W/8)
      * @param[out] output    输出结果（包含分配的 CPU/GPU 内存）
      */
-    void PostProcessorTrt(const float* m1_input, 
-                          const float* k1_input, 
-                          const float* h1_input, 
+    void PostProcessorTrt(const float* m1_input,
+                          const float* k1_input,
+                          const float* h1_input,
                           XFeatOutput& output);
-    
+
+    /**
+     * @brief 预分配 output 的 GPU 缓冲区（复用优化）
+     *
+     * 调用此方法后，PostProcessorTrt 将直接写入这些缓冲区而非重新分配。
+     *
+     * @param[out] output  将分配 d_keypoints_int, d_scores, d_descriptors, d_keypoints_float
+     */
+    void PrepareOutputBuffers(XFeatOutput& output);
+
 private:
     PostProcessConfig config_;
     cudnnHandle_t cudnn_handle_;
     cudnnTensorDescriptor_t input_desc_;
     cudnnTensorDescriptor_t output_desc_;
-    
+
     float* d_temp_softmax_;     // 临时 softmax 输出缓冲区
     int* d_keypoint_count_;     // GPU 上的关键点计数器
     cudaStream_t stream_;
+
+    // 可复用的临时缓冲区（避免每帧 cudaMalloc/cudaFree）
+    float* d_heatmap_;          // 热力图缓冲区
+    float* d_k1h_scores_;       // K1h 原始分数缓冲区
+    float* d_m1_normalized_;    // 归一化后的 M1 缓冲区
+    int max_keypoints_;         // 缓冲区支持的最大关键点数
 };
 
 #endif // XFEAT_POST_PROCESSING_H

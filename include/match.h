@@ -36,38 +36,42 @@ public:
      * @param min_cossim 最小余弦相似度阈值（默认 0.82）
      */
     explicit BruteForceMatcher(float min_cossim = 0.82f);
-    
+    ~BruteForceMatcher();
+
     /**
      * @brief 执行暴力匹配（CPU 版本）
-     * 
-     * @param[in] desc0 第一张图的描述子 (N0, 64)
-     * @param[in] num0 第一张图的关键点数量
-     * @param[in] desc1 第二张图的描述子 (N1, 64)
-     * @param[in] num1 第二张图的关键点数量
-     * @param[out] result 匹配结果
      */
     void Match(const float* desc0, int num0,
                const float* desc1, int num1,
                MatchResult& result);
-    
+
     void MatchGPU(const float* desc0, int num0,
                   const float* desc1, int num1,
                   MatchResult& result);
+
     /**
-     * @brief 设置最小余弦相似度阈值
+     * @brief 预分配 GPU 匹配缓冲区（复用优化）
      */
+    void PrepareGPU(int max_num0, int max_num1);
+
     void SetMinCosSim(float min_cossim) { min_cossim_ = min_cossim; }
-    
-    /**
-     * @brief 获取最小余弦相似度阈值
-     */
     float GetMinCosSim() const { return min_cossim_; }
 
 private:
     float min_cossim_;
-    
-    // 计算两个描述子的余弦相似度
+
     float ComputeCosSim(const float* desc0, const float* desc1);
+
+    // GPU 缓冲区（预分配复用）
+    float* d_desc0_ = nullptr;
+    float* d_desc1_ = nullptr;
+    int* d_best_idx_0to1_ = nullptr;
+    int* d_best_idx_1to0_ = nullptr;
+    float* d_best_sim_0to1_ = nullptr;
+    float* d_best_sim_1to0_ = nullptr;
+    int alloc_num0_ = 0;
+    int alloc_num1_ = 0;
+    cudaStream_t stream_ = nullptr;
 };
 
 /**
