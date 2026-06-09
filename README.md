@@ -16,7 +16,17 @@ NVIDIA TensorRT-accelerated inference pipeline for [XFeat](https://github.com/ve
 git clone --recursive https://github.com/robofans/XFeat_trt.git
 ```
 
-> `accelerated_features/` is the upstream XFeat submodule, containing the PyTorch implementation and pretrained weights.
+> `accelerated_features/` is a submodule tracking the upstream XFeat repo. If the submodule fails to clone (e.g. network issues), copy it from a local checkout or download it separately.
+
+### Download Pretrained Weights
+
+```bash
+# Create directories ignored by git on a fresh clone
+mkdir -p weights
+
+# xfeat.pt should come from the submodule. If missing (e.g. clone failed):
+cp accelerated_features/weights/xfeat.pt accelerated_features/weights/
+```
 
 ## Pipeline
 
@@ -98,18 +108,15 @@ cmake .. && make -j
 wget http://robotics.ethz.ch/~asl-datasets/ijrr_euroc_mav_dataset/machine_hall/MH_01_easy/MH_01_easy.zip
 unzip MH_01_easy.zip
 
-# Export ONNX at EuRoC resolution (752x480 → 32-aligned 736x480)
-python3 tool/xfeat_onnx_export.py --height 480 --width 736 \
-    --output weights/xfeat_euroc.onnx \
-    --weights accelerated_features/weights/xfeat.pt
-
-# Build TRT engine
-python3 tool/export_trt_fp32.py --onnx weights/xfeat_euroc.onnx \
-    --height 480 --width 736 --output weights/xfeat_euroc_fp32.trt
+# Build TRT engine at EuRoC resolution (default xfeat.onnx is 480×736, matches EuRoC crop)
+python3 tool/export_trt_fp32.py --onnx weights/xfeat.onnx \
+    --height 480 --width 736 --output weights/xfeat_fp32.trt
 
 # Run frame-to-frame matching pipeline
-./build/test_pipeline MH_01_easy/mav0/cam0/data \
-    weights/xfeat_euroc.onnx weights/xfeat_euroc_fp32.trt
+cd build
+cmake ..
+make -j
+./test_pipeline ../MH_01_easy/mav0/cam0/data ../weights/xfeat_euroc_fp32.trt
 ```
 
 `test_pipeline` reads all images in the EuRoC `cam0/data` directory, extracts XFeat features frame-by-frame, performs brute-force matching between consecutive frames, and outputs visualization images with per-frame timing.

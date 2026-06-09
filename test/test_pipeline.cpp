@@ -65,17 +65,17 @@ std::string getTimestamp(const std::string& filename) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "Usage: " << argv[0] << " <image_dir> [ONNX] [engine] [output_dir]" << std::endl;
+        std::cerr << "Usage: " << argv[0] << " <image_dir> [engine] [ONNX] [output_dir]" << std::endl;
         std::cerr << "  image_dir:  EuRoC cam0/data directory\n";
-        std::cerr << "  ONNX:       XFeat ONNX model path\n";
-        std::cerr << "  engine:     TensorRT engine file path\n";
+        std::cerr << "  engine:     TensorRT engine file path (default: ../weights/xfeat_fp32.trt)\n";
+        std::cerr << "  ONNX:       XFeat ONNX model path (only needed to build engine)\n";
         std::cerr << "  output_dir: visualization output directory\n";
         return 1;
     }
 
     std::string image_dir = argv[1];
-    std::string onnx_path = argc > 2 ? argv[2] : "../weights/xfeat.onnx";
-    std::string engine_path = argc > 3 ? argv[3] : "../weights/xfeat_fp32.trt";
+    std::string engine_path = argc > 2 ? argv[2] : "../weights/xfeat_fp32.trt";
+    std::string onnx_path = argc > 3 ? argv[3] : "../weights/xfeat.onnx";
     std::string output_dir = argc > 4 ? argv[4] : "../pipeline_output";
 
     if (!dirExists(image_dir)) {

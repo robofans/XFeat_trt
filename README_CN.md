@@ -16,7 +16,17 @@
 git clone --recursive https://github.com/robofans/XFeat_trt.git
 ```
 
-> `accelerated_features/` 是上游 XFeat 的 git submodule，包含 PyTorch 实现和预训练权重。
+> `accelerated_features/` 是上游 XFeat 的 git submodule。如果子模块克隆失败（如网络问题），可从本地拷贝或单独下载。
+
+### 下载预训练权重
+
+```bash
+# 创建被 gitignore 忽略的目录（全新克隆时不存在）
+mkdir -p weights
+# xfeat.pt 应由子模块提供。如缺失（如克隆失败）：
+cp accelerated_features/weights/xfeat.pt accelerated_features/weights/
+
+```
 
 ## 管线
 
@@ -98,18 +108,15 @@ cmake .. && make -j
 wget http://robotics.ethz.ch/~asl-datasets/ijrr_euroc_mav_dataset/machine_hall/MH_01_easy/MH_01_easy.zip
 unzip MH_01_easy.zip
 
-# 导出 EuRoC 尺寸的 ONNX（752x480 -> 32对齐 736x480）
-python3 tool/xfeat_onnx_export.py --height 480 --width 736 \
-    --output weights/xfeat_euroc.onnx \
-    --weights accelerated_features/weights/xfeat.pt
-
-# 构建对应 TRT 引擎
-python3 tool/export_trt_fp32.py --onnx weights/xfeat_euroc.onnx \
-    --height 480 --width 736 --output weights/xfeat_euroc_fp32.trt
+# 构建 EuRoC 尺寸的 TRT 引擎（默认 xfeat.onnx 即 480×736，与 EuRoC 裁剪尺寸一致）
+python3 tool/export_trt_fp32.py --onnx weights/xfeat.onnx \
+    --height 480 --width 736 --output weights/xfeat_fp32.trt
 
 # 运行帧间匹配管线
-./build/test_pipeline MH_01_easy/mav0/cam0/data \
-    weights/xfeat_euroc.onnx weights/xfeat_euroc_fp32.trt
+cd build
+cmake ..
+make -j
+./test_pipeline ../MH_01_easy/mav0/cam0/data ../weights/xfeat_euroc_fp32.trt
 ```
 
 `test_pipeline` 读取 EuRoC `cam0/data` 目录中所有图像，逐帧提取 XFeat 特征并进行帧间暴力匹配，输出匹配可视化图和每帧耗时统计。
