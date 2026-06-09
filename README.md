@@ -13,7 +13,7 @@ NVIDIA TensorRT-accelerated inference pipeline for [XFeat](https://github.com/ve
 ## Setup
 
 ```bash
-git clone --recursive <repo-url>
+git clone --recursive https://github.com/robofans/XFeat_trt.git
 ```
 
 > `accelerated_features/` is the upstream XFeat submodule, containing the PyTorch implementation and pretrained weights.

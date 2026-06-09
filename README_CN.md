@@ -13,7 +13,7 @@
 ## 克隆
 
 ```bash
-git clone --recursive <repo-url>
+git clone --recursive https://github.com/robofans/XFeat_trt.git
 ```
 
 > `accelerated_features/` 是上游 XFeat 的 git submodule，包含 PyTorch 实现和预训练权重。
